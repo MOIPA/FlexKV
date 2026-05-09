@@ -1352,6 +1352,11 @@ class PEER2CPUTransferWorker(TransferWorkerBase):
                 node_ttl_seconds=self.cache_config.node_ttl_seconds,
             )
             self.redis_meta_client.set_node_id(self.cache_config.distributed_node_id)
+            # Start nodeinfo listener and heartbeat threads so that
+            # current_node_id_set is populated; without this, is_node_active()
+            # always returns False and all PEERH2H transfers are skipped.
+            self.redis_meta_client.nodeinfo.connect()
+            self.redis_meta_client.nodeinfo.scan_active_nodes()
 
             # Persistent NodeMetaInfo Pool for skip redis operation when getting
             # NodeMetaInfo according to node_id
