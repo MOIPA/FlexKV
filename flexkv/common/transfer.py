@@ -473,6 +473,13 @@ def merge_to_batch_graph(batch_id: int,
     callbacks_by_type: Dict[TransferType, List[Callable]] = {}
     supported_types = {TransferType.DISK2H, TransferType.H2D,
                        TransferType.D2H, TransferType.H2DISK}
+    # P2P transfer types are not merged but passed through individually,
+    # because they involve cross-node RDMA/TCP transfers where batching
+    # provides little benefit and the merge logic would need to handle
+    # per-block node routing (src_block_node_ids).
+    passthrough_types = {TransferType.PEERH2H, TransferType.H2PEERH,
+                         TransferType.PEERSSD2H, TransferType.H2PEERSSD}
+    passthrough_ops: List[Tuple[TransferOp, Optional[Callable]]] = []
 
     for tt in supported_types:
         ops_by_type[tt] = []
@@ -482,10 +489,15 @@ def merge_to_batch_graph(batch_id: int,
         for op_id, op in graph._op_map.items():
             if op.transfer_type == TransferType.VIRTUAL:
                 continue
+            if op.transfer_type in passthrough_types:
+                # P2P ops: don't merge, pass through individually
+                cb = op_callback_dict.get(op.op_id)
+                passthrough_ops.append((op, cb))
+                continue
             if op.transfer_type not in supported_types:
                 raise NotImplementedError(
                     f"Batch merge does not support transfer type: {op.transfer_type}. "
-                    f"Only DISK2H, H2D, D2H, and H2DISK are supported."
+                    f"Only DISK2H, H2D, D2H, H2DISK and P2P types are supported."
                 )
             ops_by_type[op.transfer_type].append(op)
             if op.op_id in op_callback_dict:
@@ -555,6 +567,17 @@ def merge_to_batch_graph(batch_id: int,
             batch_end_op_id = merged_d2h_op.op_id
         else:
             batch_end_op_id = -1
+
+    # Add passthrough P2P ops (not merged, executed individually)
+    for op, cb in passthrough_ops:
+        # Re-assign graph_id so the op belongs to the merged graph
+        op.graph_id = merged_graph.graph_id
+        merged_graph.add_transfer_op(op)
+        if cb is not None:
+            new_op_callback_dict[op.op_id] = cb
+        # P2P ops must complete before H2D (data must be in local CPU first)
+        if merged_h2d_op is not None:
+            merged_graph.add_dependency(merged_h2d_op.op_id, op.op_id)
 
     return merged_graph, batch_end_op_id, new_op_callback_dict
 
